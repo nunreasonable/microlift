@@ -140,8 +140,8 @@ impl<'a> Lifter<'a> {
 
     pub(super) fn handle_lea(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let reg = instruction.op0_register();
-        let ptr = self.get_mem_ptr(instruction, 1)?;
-        // `get_mem_ptr` is `I64`; `set_reg_val` wants the register's natural width.
+        let ptr = self.effective_address(instruction, 1)?;
+        // `effective_address` is `I64`; `set_reg_val` wants the register's natural width.
         let val = if reg.size() == 8 {
             ptr
         } else {
@@ -311,11 +311,12 @@ impl<'a> Lifter<'a> {
     /// Zero-extended 64-bit address held in a string-op index register.
     fn string_ptr(&mut self, reg: Register) -> crate::Result<Value> {
         let v = self.get_reg_val(reg)?;
-        Ok(if self.builder.func.dfg.value_type(v) == types::I64 {
+        let ptr = if self.builder.func.dfg.value_type(v) == types::I64 {
             v
         } else {
             self.builder.ins().uextend(types::I64, v)
-        })
+        };
+        Ok(self.moved(ptr))
     }
 
     /// Advance a string index register by ±`element_size` (per `DF`) in its own width, so it wraps within the address size.

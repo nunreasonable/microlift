@@ -459,7 +459,30 @@ impl<'a> Lifter<'a> {
         }
     }
 
-    pub fn get_mem_ptr(
+    /// Where an access through memory operand `op_index` goes.
+    pub fn get_mem_ptr(&mut self, instruction: &Instruction, op_index: u32) -> crate::Result<Value> {
+        let ptr = self.effective_address(instruction, op_index)?;
+        Ok(self.moved(ptr))
+    }
+
+    /// `ptr`, or where the host keeps it under [`LifterConfig::moved_range`].
+    ///
+    /// [`LifterConfig::moved_range`]: crate::core::LifterConfig::moved_range
+    pub(super) fn moved(&mut self, ptr: Value) -> Value {
+        let Some(range) = self.config.moved_range else {
+            return ptr;
+        };
+        let offset = self.builder.ins().iadd_imm_s(ptr, range.guest.wrapping_neg() as i64);
+        let inside = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, offset, range.len as i64);
+        let host = self.builder.ins().iadd_imm_s(offset, range.host as i64);
+        self.builder.ins().select(inside, host, ptr)
+    }
+
+    /// The address memory operand `op_index` names, as `LEA` computes it.
+    pub fn effective_address(
         &mut self,
         instruction: &Instruction,
         _op_index: u32,
