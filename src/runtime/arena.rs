@@ -214,11 +214,31 @@ fn memory_object() -> Option<libc::c_int> {
     (fd >= 0).then_some(fd)
 }
 
+/// OpenBSD refuses mappings both writable and executable, so the object is needed.
+#[cfg(target_os = "openbsd")]
+fn memory_object() -> Option<libc::c_int> {
+    let mut name = *b"/tmp/microlift.XXXXXXXXXX\0";
+    // SAFETY: a writable, NUL-terminated template.
+    let fd = unsafe { shm_mkstemp(name.as_mut_ptr().cast()) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: the name just created; the descriptor keeps the object alive.
+    unsafe { libc::shm_unlink(name.as_ptr().cast()) };
+    Some(fd)
+}
+
+#[cfg(target_os = "openbsd")]
+unsafe extern "C" {
+    fn shm_mkstemp(template: *mut libc::c_char) -> libc::c_int;
+}
+
 #[cfg(not(any(
     target_os = "macos",
     target_os = "linux",
     target_os = "android",
-    target_os = "freebsd"
+    target_os = "freebsd",
+    target_os = "openbsd"
 )))]
 fn memory_object() -> Option<libc::c_int> {
     None
