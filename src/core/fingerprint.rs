@@ -112,6 +112,7 @@ impl LifterConfig {
             direct_entries,
             optimizations,
             live_immediates,
+            moved_range,
         } = self;
         let mut hasher = StableHasher::new();
         address_mode.hash(&mut hasher);
@@ -129,6 +130,7 @@ impl LifterConfig {
         atomic128.hash(&mut hasher);
         total_store_order.hash(&mut hasher);
         live_immediates.hash(&mut hasher);
+        moved_range.hash(&mut hasher);
         generated_nan.hash(&mut hasher);
         analysis_mode.hash(&mut hasher);
         exit_trampoline_address.hash(&mut hasher);
@@ -176,6 +178,14 @@ mod tests {
             },
             LifterConfig {
                 live_immediates: true,
+                ..LifterConfig::default()
+            },
+            LifterConfig {
+                moved_range: Some(crate::core::MovedRange {
+                    guest: 0x7fff_ffe0_0000,
+                    len: 0x1000,
+                    host: 0x7eff_ffe0_0000,
+                }),
                 ..LifterConfig::default()
             },
             LifterConfig {

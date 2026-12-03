@@ -468,13 +468,37 @@ impl<'a> Lifter<'a> {
         Ok(self.add_segment_base(offset, instruction.memory_segment()))
     }
 
+    /// The linear address of `offset` in `segment`, or where the host keeps it
+    /// under [`LifterConfig::moved_range`]. String destinations (`ES:RDI`) do
+    /// not come through here, so they are not moved.
+    ///
+    /// [`LifterConfig::moved_range`]: crate::core::LifterConfig::moved_range
     pub(super) fn add_segment_base(&mut self, offset: Value, segment: Register) -> Value {
-        let base = match segment {
-            Register::FS => self.get_fs_base(),
-            Register::GS => self.get_gs_base(),
-            _ => return offset,
+        let linear = match segment {
+            Register::FS => {
+                let base = self.get_fs_base();
+                self.builder.ins().iadd(base, offset)
+            }
+            Register::GS => {
+                let base = self.get_gs_base();
+                self.builder.ins().iadd(base, offset)
+            }
+            _ => offset,
         };
-        self.builder.ins().iadd(base, offset)
+        self.moved(linear)
+    }
+
+    fn moved(&mut self, ptr: Value) -> Value {
+        let Some(range) = self.config.moved_range else {
+            return ptr;
+        };
+        let offset = self.builder.ins().iadd_imm_s(ptr, range.guest.wrapping_neg() as i64);
+        let inside = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, offset, range.len as i64);
+        let host = self.builder.ins().iadd_imm_s(offset, range.host as i64);
+        self.builder.ins().select(inside, host, ptr)
     }
 
     /// The effective offset, before adding a segment base.

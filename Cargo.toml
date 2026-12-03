@@ -303,6 +303,10 @@ name = "live_immediate_tests"
 required-features = ["testkit"]
 
 [[test]]
+name = "moved_range_tests"
+required-features = ["testkit"]
+
+[[test]]
 name = "block_link_tests"
 required-features = ["testkit"]
 

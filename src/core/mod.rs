@@ -1061,6 +1061,19 @@ pub struct LifterConfig {
     /// For code a JIT patches in place: rewriting a call target held in such an immediate
     /// then neither changes nor invalidates the translation. Costs one load per such `MOV`.
     pub live_immediates: bool,
+    /// Guest memory the host keeps somewhere else. Costs a compare and a select per
+    /// access. See [`MovedRange`].
+    pub moved_range: Option<MovedRange>,
+}
+
+/// A guest range the host cannot map where the guest expects it, such as Darwin's
+/// comm page above OpenBSD's user address space: each access within `guest..guest +
+/// len` goes to the same offset from `host`. Address arithmetic still sees `guest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MovedRange {
+    pub guest: u64,
+    pub len: u64,
+    pub host: u64,
 }
 
 // `Arc` is deliberate: a host may move a config across threads under its own safety argument.
@@ -1103,6 +1116,7 @@ impl Default for LifterConfig {
             direct_entries: None,
             optimizations: Optimizations::none(),
             live_immediates: false,
+            moved_range: None,
         }
     }
 }
