@@ -196,7 +196,7 @@ fn an_image_holds_no_host_or_guest_run_time_address() {
         .iter()
         .filter_map(|t| match t {
             GotTarget::Host(host) => Some(format!("{}`{}", host.provider, host.name)),
-            GotTarget::GuestSlide => Some("slide".into()),
+            GotTarget::GuestAddress(_) => Some("slide".into()),
             _ => None,
         })
         .collect();
@@ -380,6 +380,47 @@ fn a_region_naming_a_missing_symbol_is_refused() {
         image.region(index).unwrap().is_none(),
         "published a region whose imports nothing provides"
     );
+}
+
+#[test]
+fn a_region_keeps_its_guest_code_map_through_a_file() {
+    // top: add rax, rbx; dec rcx; jnz top; lea rdx, [rip]; ret
+    let bytes = [
+        0x48, 0x01, 0xD8, 0x48, 0xFF, 0xC9, 0x75, 0xF8, 0x48, 0x8D, 0x15, 0, 0, 0, 0, 0xC3,
+    ];
+    let config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        ..LifterConfig::default()
+    };
+    let code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config.clone()).unwrap();
+    let compiled = PicCompiler::new(pic_isa()).unwrap().compile(code).unwrap();
+    assert!(compiled.meta.map.ranges().len() > 1);
+
+    let file = image_file(config, &bytes, &[DEFAULT_LIFT_BASE]);
+    let image = load(&file, &Resolver { slide: 0 });
+    let region = region_at(&image, DEFAULT_LIFT_BASE).expect("a region");
+    assert_eq!(region.map, compiled.meta.map);
+}
+
+#[test]
+fn a_region_loaded_at_a_slide_maps_host_code_to_slid_guest_addresses() {
+    // top: add rax, rbx; dec rcx; jnz top; lea rdx, [rip]; ret
+    let bytes = [
+        0x48, 0x01, 0xD8, 0x48, 0xFF, 0xC9, 0x75, 0xF8, 0x48, 0x8D, 0x15, 0, 0, 0, 0, 0xC3,
+    ];
+    let config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        ..LifterConfig::default()
+    };
+    let file = image_file(config, &bytes, &[DEFAULT_LIFT_BASE]);
+    let slide = 0x5_0000_0000;
+    let unslid = region_at(&load(&file, &Resolver { slide: 0 }), DEFAULT_LIFT_BASE).unwrap();
+    let image = load(&file, &Resolver { slide });
+    let region = region_at(&image, DEFAULT_LIFT_BASE + slide).expect("a region");
+
+    let slid_vas: Vec<u64> = unslid.map.ranges().iter().map(|r| r.guest_va + slide).collect();
+    let vas: Vec<u64> = region.map.ranges().iter().map(|r| r.guest_va).collect();
+    assert_eq!(vas, slid_vas);
 }
 
 #[test]
@@ -596,7 +637,10 @@ fn a_jit_body_stays_aligned_after_an_odd_number_of_got_slots() {
     let bytes = [0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3]; // lea rax,[rip]; ret
     let code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config.clone()).unwrap();
     let object = jit.compiler().compile(code).unwrap();
-    assert_eq!(object.code.targets, [GotTarget::GuestSlide]);
+    assert_eq!(
+        object.code.targets,
+        [GotTarget::GuestAddress(DEFAULT_LIFT_BASE)]
+    );
     let code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config).unwrap();
     let region = jit.compile(code).unwrap().region;
     assert!((region.link_target as u64).is_multiple_of(microlift::image::TEXT_ALIGN));
@@ -663,4 +707,40 @@ fn direct_entries_survive_the_file_and_the_slide() {
     assert_ne!(entry, returned);
     assert!(![entry, returned].contains(&(translation.link_target as u64)));
     assert_eq!(run(translation.entry, resume, 0).rax, 7);
+}
+
+#[test]
+fn a_supersede_flag_survives_the_file_and_the_slide() {
+    use microlift::core::exit::TransferKind;
+    use microlift::core::link::BlockLinkConfig;
+    use microlift::core::pin::PinnedAbi;
+
+    let config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        block_link: Some(
+            BlockLinkConfig::new(1024)
+                .pinned(PinnedAbi::new().with(microlift::arch::x86_64::pin::RSP)),
+        ),
+        link_cells: true,
+        exit_trampoline_address: Some(EXIT_TRAMPOLINE),
+        supersedable: true,
+        ..LifterConfig::default()
+    };
+    // mov rax, 7 ; ret
+    let bytes = [0x48, 0xC7, 0xC0, 0x07, 0, 0, 0, 0xC3];
+    let slide = 0x5000;
+    let file = image_file(config, &bytes, &[DEFAULT_LIFT_BASE]);
+    let image = load(&file, &Resolver { slide });
+    let start = DEFAULT_LIFT_BASE + slide;
+    let translation = region_at(&image, start).unwrap().translation;
+    assert!(translation.is_supersedable());
+    assert_eq!(run(translation.entry, start, 0).rax, 7);
+
+    translation.supersede();
+    let ctx = run(translation.entry, start, 0);
+    assert_eq!(ctx.rax, 0);
+    assert_eq!(
+        TransferKind::try_from(ctx.exit_code),
+        Ok(TransferKind::Superseded)
+    );
 }

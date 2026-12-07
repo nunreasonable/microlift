@@ -29,7 +29,7 @@ use crate::core::symbol::{HostSymbol, HostSymbolKind, ImportDecision};
 const MAGIC: [u8; 8] = *b"MLIMAGE2";
 
 /// Bumped whenever the encoding or the meaning of a field changes.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 7;
 
 /// Mapping granularity: the largest host page size.
 pub const PAGE: u64 = 16 * 1024;
@@ -195,7 +195,8 @@ impl Header {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SharedEntry {
     Host(HostSymbol),
-    GuestSlide,
+    /// The image's slide plus a lift-time guest VA.
+    GuestAddress(u64),
     /// An offset into the code: a helper or a table.
     Text(u64),
 }
@@ -511,7 +512,7 @@ impl Writer {
         }
         let entry = match target {
             GotTarget::Host(symbol) => SharedEntry::Host(symbol.clone()),
-            GotTarget::GuestSlide => SharedEntry::GuestSlide,
+            GotTarget::GuestAddress(va) => SharedEntry::GuestAddress(*va),
             GotTarget::Helper(_) | GotTarget::Table(_) => {
                 SharedEntry::Text(*self.placed.get(target).ok_or_else(|| {
                     malformed("a helper or table is referenced before it is written")
@@ -567,6 +568,7 @@ impl Writer {
             out.push(match site.kind {
                 LinkSiteKind::StaticEdge => 0,
                 LinkSiteKind::CallReturn => 1,
+                LinkSiteKind::Supersede => 2,
             });
         }
         varint::put(out, meta.import_decisions.len() as u64);
@@ -574,14 +576,22 @@ impl Writer {
             let index = self.site(*va, decision);
             varint::put(out, index.into());
         }
+        // Most ranges follow the previous one directly and lie a few bytes from its
+        // guest instruction, so a range is usually two bytes: its length with a bit
+        // saying whether a gap follows, and its guest address from the previous one.
         let ranges = meta.map.ranges();
         varint::put(out, ranges.len() as u64);
         let mut end = 0u32;
+        let mut guest_va = base;
         for range in ranges {
-            varint::put_signed(out, i64::from(range.start) - i64::from(end));
-            varint::put(out, (range.end - range.start).into());
-            varint::put_signed(out, delta(range.guest_va, base));
+            let gap = i64::from(range.start) - i64::from(end);
+            varint::put(out, u64::from(range.len()) << 1 | u64::from(gap != 0));
+            if gap != 0 {
+                varint::put_signed(out, gap);
+            }
+            varint::put_signed(out, delta(range.guest_va, guest_va));
             end = range.end;
+            guest_va = range.guest_va;
         }
     }
 }
@@ -605,7 +615,10 @@ fn encode_symbol(symbol: &HostSymbol, out: &mut Vec<u8>) {
 
 fn encode_shared(entry: &SharedEntry, out: &mut Vec<u8>) {
     match entry {
-        SharedEntry::GuestSlide => out.push(0),
+        SharedEntry::GuestAddress(va) => {
+            out.push(0);
+            varint::put(out, *va);
+        }
         SharedEntry::Host(symbol) => encode_symbol(symbol, out),
         SharedEntry::Text(offset) => {
             out.push(4);
@@ -689,7 +702,7 @@ impl<'a> View<'a> {
                 }))
             };
             entries.push(match tag {
-                0 => SharedEntry::GuestSlide,
+                0 => SharedEntry::GuestAddress(r.get()?),
                 1 => {
                     let signature = r.str()?.into();
                     symbol(&mut r, HostSymbolKind::Function(signature))?
@@ -816,6 +829,7 @@ impl<'a> View<'a> {
             let kind = match r.byte()? {
                 0 => LinkSiteKind::StaticEdge,
                 1 => LinkSiteKind::CallReturn,
+                2 => LinkSiteKind::Supersede,
                 _ => return Err(malformed("unknown link site kind")),
             };
             meta.link_sites.push(LinkSite { target, kind });
@@ -828,13 +842,20 @@ impl<'a> View<'a> {
         }
         let mut ranges = Vec::new();
         let mut end = 0i64;
+        let mut guest_va = base;
         for _ in 0..r.count()? {
-            let start = end + r.get_signed()?;
-            let len = i64::from(r.get_u32()?);
-            let guest_va = base.wrapping_add_signed(r.get_signed()?);
+            let packed = r.get()?;
+            let gap = match packed & 1 {
+                0 => 0,
+                _ => r.get_signed()?,
+            };
+            let start = end + gap;
+            let len = u32::try_from(packed >> 1).map_err(|_| malformed("bad map range"))?;
+            guest_va = guest_va.wrapping_add_signed(r.get_signed()?);
             let range = GuestCodeRange {
                 start: u32::try_from(start).map_err(|_| malformed("bad map range"))?,
-                end: u32::try_from(start + len).map_err(|_| malformed("bad map range"))?,
+                end: u32::try_from(start + i64::from(len))
+                    .map_err(|_| malformed("bad map range"))?,
                 guest_va,
             };
             end = i64::from(range.end);

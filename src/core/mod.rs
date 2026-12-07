@@ -108,10 +108,54 @@ pub trait GuestArch: Sized {
         None
     }
 
-    /// Context offset the entry thunk loads and stores pinned `reg` at.
+    /// Context offset the entry thunk loads and stores pinned `reg` at, or `None` for a
+    /// slot that encodes state the context holds in another form (see the `*_unplaced_*` hooks).
     fn pinned_slot_offset(_reg: PinnedReg) -> Option<i32> {
         None
     }
+
+    /// Whether this guest can run under `abi` as a whole; `false` disables pinning.
+    fn pinned_abi_supported(_abi: &PinnedAbi) -> bool {
+        true
+    }
+
+    /// Entry thunk: the value of unplaced pinned `reg`, built from the context.
+    fn load_unplaced_pinned(
+        _builder: &mut FunctionBuilder,
+        _ctx_ptr: Value,
+        _flags: MemFlagsData,
+        reg: PinnedReg,
+    ) -> Value {
+        unreachable!("{reg:?} has no context offset and no unplaced encoding")
+    }
+
+    /// Entry thunk: write the unplaced pinned slots back into the context, all at once.
+    fn store_unplaced_pinned(
+        _builder: &mut FunctionBuilder,
+        _ctx_ptr: Value,
+        _flags: MemFlagsData,
+        slots: &[(PinnedReg, Value)],
+    ) {
+        assert!(slots.is_empty(), "unplaced pinned slots need a guest encoding");
+    }
+
+    /// [`LiftEngine::publish_pinned`]'s half for unplaced slots.
+    fn publish_unplaced_pinned(_lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()> {
+        Ok(())
+    }
+
+    /// [`LiftEngine::reload_pinned`]'s half for unplaced slots.
+    fn reload_unplaced_pinned(_lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()> {
+        Ok(())
+    }
+
+    /// Bring pinned slots that the frontend updates lazily up to date before they are read.
+    /// Called before pinned values leave the region and at the end of every instruction.
+    fn settle_pinned(_lifter: &mut LiftEngine<'_, Self>) {}
+
+    /// A guest block starts; whatever the previous one left unsettled ended in an exit,
+    /// which settled on its own path ([`Self::settle_pinned`]).
+    fn block_started(_lifter: &mut LiftEngine<'_, Self>) {}
 
     fn context_ptr_var(state: &Self::RegState) -> Variable;
     fn image_base_var(state: &Self::RegState) -> Variable;
@@ -367,10 +411,12 @@ pub fn pinned_abi_for<A: GuestArch>(config: &LifterConfig) -> Option<PinnedAbi> 
     }
     A::block_link_offsets()?;
     let abi = config.block_link?.pinned_abi()?;
-    abi.slots()
-        .iter()
-        .all(|&reg| A::pinned_slot_type(reg, config).is_some())
-        .then_some(abi)
+    (A::pinned_abi_supported(&abi)
+        && abi
+            .slots()
+            .iter()
+            .all(|&reg| A::pinned_slot_type(reg, config).is_some()))
+    .then_some(abi)
 }
 
 fn pinned_slot_types<A: GuestArch>(abi: &PinnedAbi, config: &LifterConfig) -> Vec<types::Type> {
@@ -447,9 +493,11 @@ fn build_entry_thunk<A: GuestArch>(
     }
     let mut args = vec![ctx_ptr];
     for (&reg, &ty) in abi.slots().iter().zip(slot_types) {
-        let offset =
-            A::pinned_slot_offset(reg).expect("a guest that types a pinned slot must place it");
-        args.push(builder.ins().load(ty, flags, ctx_ptr, offset));
+        let value = match A::pinned_slot_offset(reg) {
+            Some(offset) => builder.ins().load(ty, flags, ctx_ptr, offset),
+            None => A::load_unplaced_pinned(&mut builder, ctx_ptr, flags, reg),
+        };
+        args.push(value);
     }
 
     // The pinned register is the host's outside the region.
@@ -469,10 +517,16 @@ fn build_entry_thunk<A: GuestArch>(
         builder.ins().store(flags, top, ctx_ptr, offsets.top);
         builder.ins().set_pinned_reg(hosts);
     }
+    let mut unplaced = Vec::new();
     for (&reg, value) in abi.slots().iter().zip(results) {
-        let offset = A::pinned_slot_offset(reg).expect("placed above");
-        builder.ins().store(flags, value, ctx_ptr, offset);
+        match A::pinned_slot_offset(reg) {
+            Some(offset) => {
+                builder.ins().store(flags, value, ctx_ptr, offset);
+            }
+            None => unplaced.push((reg, value)),
+        }
     }
+    A::store_unplaced_pinned(&mut builder, ctx_ptr, flags, &unplaced);
     builder.ins().return_(&[]);
     // Only stack-map layout consults this; the thunk has none.
     builder.finalize(isa::TargetFrontendConfig {
@@ -487,27 +541,30 @@ fn build_entry_thunk<A: GuestArch>(
 struct SoleEntry {
     lift_base: u64,
     address_mode: AddressMode,
-    /// What names [`DataTarget::GuestSlide`] under [`AddressMode::Relocated`].
-    slide: UserExternalName,
+    /// What names its [`DataTarget::GuestAddress`] under [`AddressMode::Relocated`].
+    slid: UserExternalName,
 }
 
 impl SoleEntry {
-    /// For `code`, which gains an import of the slide if its address needs one.
+    /// For `code`, which gains an import of its run-time lift base if its address needs one.
     fn new(code: &mut LiftedCode, config: &LifterConfig) -> Self {
         let imports = &mut code.data_imports;
-        let slide = |import: &DataImport| import.target == DataTarget::GuestSlide;
-        let position = imports.iter().position(slide).unwrap_or(imports.len());
+        let target = DataTarget::GuestAddress(code.lift_base);
+        let position = imports
+            .iter()
+            .position(|import| import.target == target)
+            .unwrap_or(imports.len());
         if position == imports.len() && config.address_mode == AddressMode::Relocated {
             imports.push(DataImport {
-                target: DataTarget::GuestSlide,
-                address: config.guest_slide,
+                target,
+                address: config.guest_slide.wrapping_add(code.lift_base),
             });
         }
         let before = !code.link_sites.is_empty() as usize + code.data_objects.len();
         Self {
             lift_base: code.lift_base,
             address_mode: config.address_mode,
-            slide: UserExternalName {
+            slid: UserExternalName {
                 namespace: 1,
                 index: (before + position) as u32,
             },
@@ -527,8 +584,8 @@ impl SoleEntry {
             AddressMode::Relocated => {
                 let name = builder
                     .func
-                    .declare_imported_user_function(self.slide.clone());
-                let slide = builder.func.create_global_value(
+                    .declare_imported_user_function(self.slid.clone());
+                let address = builder.func.create_global_value(
                     cranelift_codegen::ir::GlobalValueData::Symbol {
                         name: ExternalName::user(name),
                         offset: 0.into(),
@@ -537,8 +594,7 @@ impl SoleEntry {
                         tls: false,
                     },
                 );
-                let slide = builder.ins().symbol_value(types::I64, slide);
-                builder.ins().iadd_imm_s(slide, self.lift_base as i64)
+                builder.ins().symbol_value(types::I64, address)
             }
         }
     }
@@ -624,6 +680,7 @@ fn lift_function<A: GuestArch>(
     engine.link_cell_by_target = link_sites
         .iter()
         .enumerate()
+        .filter(|(_, site)| site.kind != link::LinkSiteKind::Supersede)
         .map(|(index, site)| (site.target, index))
         .collect();
     engine.link_sites = link_sites;
@@ -880,8 +937,8 @@ pub enum AddressMode {
     /// `image_base + (va - lift_base)`, with `image_base` read from the context.
     #[default]
     ImageBaseRelative,
-    /// `slide + va`, the slide a [`DataTarget::GuestSlide`] relocation patched in once at
-    /// definition or load, so no use pays an add. JIT definitions take
+    /// `slide + va`: the run-time lift base, from a [`DataTarget::GuestAddress`] entry
+    /// patched once at definition or load, plus `va - lift_base`. JIT definitions take
     /// [`LifterConfig::guest_slide`].
     Relocated,
     /// Baked-in `iconst` VAs, valid only at the lift base; for JITs that re-lift each run.
@@ -1053,6 +1110,13 @@ pub struct LifterConfig {
     /// Give entries functions of their own, so a link to one runs only its code. Off by
     /// default; see [`crate::core::split`] for when it is inert.
     pub direct_entries: Option<split::SplitConfig>,
+    /// Check a flag the host sets once it has replaced this region (`Translation::supersede`)
+    /// on every entry, and exit with `TransferKind::Superseded` if set. For code a host
+    /// upgrades, so a thread that only ever links reaches the replacement.
+    ///
+    /// Takes cell 0 ([`LinkSiteKind::Supersede`](link::LinkSiteKind::Supersede)), so it needs
+    /// [`link_cells`](Self::link_cells) and [`block_link`](Self::block_link), or it is inert.
+    pub supersedable: bool,
     /// Emitted-code optimizations; some trade rarely-relied-on accuracy such as NaN payloads.
     pub optimizations: Optimizations,
     /// Read the 8-byte immediate of `MOV r64, imm64` from guest memory at run time instead
@@ -1114,6 +1178,7 @@ impl Default for LifterConfig {
             host_call_frames: None,
             side_stack: None,
             direct_entries: None,
+            supersedable: false,
             optimizations: Optimizations::none(),
             live_immediates: false,
             moved_range: None,
@@ -1689,6 +1754,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         if self.pinned_slots.is_empty() {
             return Vec::new();
         }
+        A::settle_pinned(self);
         let mut args = Vec::with_capacity(self.pinned_slots.len() + 1);
         args.push(self.builder.use_var(A::context_ptr_var(&self.state)));
         let vars: Vec<Variable> = self.pinned_slots.iter().map(|&(_, v, _)| v).collect();
@@ -1712,13 +1778,23 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// Invariant: a pinned register is in the context whenever host code executes.
     /// No-op when unpinned.
     pub fn publish_pinned(&mut self) -> crate::Result<()> {
+        self.publish_pinned_registers()?;
+        A::publish_unplaced_pinned(self)
+    }
+
+    /// [`Self::publish_pinned`] without the unplaced slots, for host code that by contract
+    /// reads none of the state they encode (a fast import, or a bridge whose masked sync
+    /// already published what it reads).
+    pub fn publish_pinned_registers(&mut self) -> crate::Result<()> {
         if self.pinned_slots.is_empty() {
             return Ok(());
         }
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
         let slots = self.pinned_slots.clone();
         for (reg, var, _) in slots {
-            let offset = A::pinned_slot_offset(reg).expect("a pinned slot has a context offset");
+            let Some(offset) = A::pinned_slot_offset(reg) else {
+                continue;
+            };
             let val = self.builder.use_var(var);
             self.ctx_store(val, ctx_ptr, offset);
         }
@@ -1737,12 +1813,14 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
         let slots = self.pinned_slots.clone();
         for (reg, var, ty) in slots {
-            let offset = A::pinned_slot_offset(reg).expect("a pinned slot has a context offset");
+            let Some(offset) = A::pinned_slot_offset(reg) else {
+                continue;
+            };
             let val = self.ctx_load(ty, ctx_ptr, offset);
             self.builder.def_var(var, val);
         }
         self.reload_side_stack();
-        Ok(())
+        A::reload_unplaced_pinned(self)
     }
 
     /// Imported signature of a pinned region, for the probe's indirect tail call.
@@ -2104,7 +2182,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 }
             };
             if !links {
-                let target_offset = self.to_lift_va(target);
+                let target_offset = self.to_lift_offset(target);
                 let external = self.builder.create_block();
                 self.emit_region_switch(target_offset, external, |lifter, offset| {
                     !returns_only || lifter.internal_returns.contains(&offset)
@@ -2381,10 +2459,14 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         Some(self.builder.ins().iadd_imm_s(address, offset))
     }
 
-    /// `slide + offset` under [`AddressMode::Relocated`].
-    fn slid(&mut self, offset: u64) -> Value {
-        let slide = self.config.guest_slide;
-        self.data_address(DataTarget::GuestSlide, slide, offset as i64)
+    /// `slide + va` under [`AddressMode::Relocated`], as an offset from the run-time
+    /// lift base: guest addresses cluster around the region, so most offsets fit an
+    /// add's immediate where a whole VA takes several instructions to build.
+    fn slid(&mut self, va: u64) -> Value {
+        let base = self.lift_base;
+        let address = self.config.guest_slide.wrapping_add(base);
+        let offset = va.wrapping_sub(base) as i64;
+        self.data_address(DataTarget::GuestAddress(base), address, offset)
             .expect("a lift has one slide")
     }
 
@@ -2587,6 +2669,30 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         }
     }
 
+    /// Run-time address `addr` as an offset from the lift base, what dispatch compares:
+    /// offsets within a region fit a compare's immediate, where whole VAs do not.
+    fn to_lift_offset(&mut self, addr: Value) -> Value {
+        match self.config.address_mode {
+            AddressMode::ImageBaseRelative => {
+                let image_base = self.builder.use_var(A::image_base_var(&self.state));
+                self.builder.ins().isub(addr, image_base)
+            }
+            AddressMode::Direct => {
+                let base = (self.lift_base as i64).wrapping_neg();
+                self.builder.ins().iadd_imm_s(addr, base)
+            }
+            AddressMode::Relocated => {
+                let base = self.slid(self.lift_base);
+                self.builder.ins().isub(addr, base)
+            }
+        }
+    }
+
+    /// The [`Switch`] key of lift-time VA `va` for a [`Self::to_lift_offset`].
+    fn dispatch_key(&self, va: u64) -> u128 {
+        va.wrapping_sub(self.lift_base).into()
+    }
+
     /// Write the PC and exit_reason to the context. Shared by all sync paths.
     pub fn flush_rip_and_reason(
         &mut self,
@@ -2624,20 +2730,16 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         }
     }
 
-    /// Dispatch lift-time VA `target` to the in-region block `serves` accepts that starts
-    /// there, else `external`.
+    /// Dispatch `rel`, a [`Self::to_lift_offset`], to the in-region block `serves` accepts
+    /// that starts there, else `external`.
     fn emit_region_switch(
         &mut self,
-        target: Value,
+        rel: Value,
         external: Block,
         serves: impl Fn(&Self, u64) -> bool,
     ) {
         let span = self.lift_end.wrapping_sub(self.lift_base);
         let inside = self.builder.create_block();
-        let rel = self
-            .builder
-            .ins()
-            .iadd_imm_s(target, (self.lift_base as i64).wrapping_neg());
         let outside =
             self.builder
                 .ins()
@@ -2656,9 +2758,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             .collect();
         arms.sort_unstable_by_key(|&(offset, _)| offset);
         for (offset, block) in arms {
-            switch.set_entry(offset as u128, block);
+            switch.set_entry(self.dispatch_key(offset), block);
         }
-        switch.emit(&mut self.builder, target, external);
+        switch.emit(&mut self.builder, rel, external);
     }
 
     /// Whether this lift emits link probes at all.
@@ -2696,6 +2798,49 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             .push(crate::core::link::LinkSite { target, kind });
         self.link_cell_by_target.insert(target, index);
         index
+    }
+
+    /// Exit with `TransferKind::Superseded` if the host has replaced this region, before any
+    /// guest state is loaded; see [`LifterConfig::supersedable`].
+    fn emit_supersede_check(&mut self) {
+        if !self.config.supersedable || !self.link_cells() {
+            return;
+        }
+        self.reserve_supersede_cell();
+        let flags = self.link_cell_flags;
+        let base = self.link_cell_base();
+        let offset = link::SUPERSEDE_CELL as i32 * link::ENTRY_SIZE as i32 + link::CODE_OFFSET;
+        let superseded = self.builder.ins().load(types::I64, flags, base, offset);
+        let exit = self.builder.create_block();
+        let enter = self.builder.create_block();
+        self.builder.ins().brif(superseded, exit, &[], enter, &[]);
+        self.builder.seal_block(exit);
+        self.builder.seal_block(enter);
+
+        self.builder.switch_to_block(exit);
+        self.visited_blocks.insert(exit);
+        // Links store the PC they enter at, so the host finds where to continue.
+        self.write_exit_reason(ExitReason::UnknownJump);
+        self.write_exit_code(TransferKind::Superseded as u32);
+        self.emit_host_return();
+
+        self.builder.switch_to_block(enter);
+        self.visited_blocks.insert(enter);
+    }
+
+    /// Every function of a split region shares the flag the first one reserved.
+    fn reserve_supersede_cell(&mut self) {
+        if self.link_sites.is_empty() {
+            self.link_sites.push(link::LinkSite {
+                target: self.lift_base,
+                kind: link::LinkSiteKind::Supersede,
+            });
+        }
+        assert_eq!(
+            self.link_sites[link::SUPERSEDE_CELL].kind,
+            link::LinkSiteKind::Supersede,
+            "the superseded flag is reserved before any link cell"
+        );
     }
 
     /// Base address of this region's cell array.
@@ -3583,6 +3728,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         } = discovery;
         let ip = self.lift_base;
         self.open_function();
+        self.emit_supersede_check();
         A::load_state_from_context(self)?;
 
         if self.config.resumption == VmResumptionPoints::All {
@@ -3623,6 +3769,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             self.builder.switch_to_block(block);
             self.visited_blocks.insert(block);
             self.block_terminated = false;
+            A::block_started(self);
 
             let mut cur = leader;
             let mut first = true;
@@ -3683,6 +3830,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     if self.block_terminated {
                         break;
                     }
+                    A::settle_pinned(self);
                     cur = end;
                     continue;
                 }
@@ -3696,6 +3844,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 if self.block_terminated {
                     break;
                 }
+                A::settle_pinned(self);
                 cur = next_ip;
             }
         }
@@ -3732,7 +3881,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     let in_region = self.in_region(offset);
                     let tail = self.runs_off_region(offset, decoded.get(&offset));
                     if !self.config.strict_resume || (in_region && !tail) {
-                        switch.set_entry(offset.into(), block);
+                        switch.set_entry(self.dispatch_key(offset), block);
                     }
                     if in_region && !tail {
                         self.emitted_resume_points.push(offset);
@@ -3760,12 +3909,12 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     fn emit_entry_dispatch(&mut self, switch: Switch, otherwise: Block) {
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
         let pc_val = self.ctx_load(types::I64, ctx_ptr, A::pc_offset());
-        let entry_va = self.to_lift_va(pc_val);
+        let entry = self.to_lift_offset(pc_val);
         let refuse = self
             .config
             .strict_resume
             .then(|| self.builder.create_block());
-        switch.emit(&mut self.builder, entry_va, refuse.unwrap_or(otherwise));
+        switch.emit(&mut self.builder, entry, refuse.unwrap_or(otherwise));
 
         // Filled now: `switch.emit` terminates its block.
         if let Some(refuse) = refuse {
@@ -3870,7 +4019,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let arm = arms
                 .entry(part)
                 .or_insert_with(|| self.builder.create_block());
-            switch.set_entry(va.into(), *arm);
+            switch.set_entry(self.dispatch_key(va), *arm);
         }
         let otherwise = arms[&routes[0].1];
         self.emit_entry_dispatch(switch, otherwise);
